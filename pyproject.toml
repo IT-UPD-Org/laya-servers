@@ -1,0 +1,25 @@
+[project]
+name = "laya-servers"
+version = "0.1.0"
+description = "Laya System One API (/v1/systemone) serving convaiinnovations/laya-multilingual"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "laya[serve]==0.4.16",
+    "torch==2.14.0",
+]
+
+[tool.uv]
+# The app is the installed `laya` package; this project only pins its dependencies.
+package = false
+
+# Linux wheels come from PyTorch's CUDA 13.0 index (they run on the CPU too when
+# no GPU is visible); everywhere else gets the CPU build from PyPI.
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
