@@ -13,24 +13,36 @@ ENV ORT_CUDA_VERSION=13 \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH \
     DEBIAN_FRONTEND=noninteractive
-WORKDIR /app
+WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates pkg-config libssl-dev cmake g++ && rm -rf /var/lib/apt/lists/* && \
     curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" && \
     rustc --version
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# No cache mount for target/: ort-sys symlinks its downloaded libraries into
+# target/release, and a cached target/ can skip the download those links point at.
+# The CUDA provider libraries are loaded at runtime from the binary's directory, so
+# the build fails here if they are missing rather than at deploy time.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
     cargo build --release --locked --features "$CARGO_FEATURES" && \
     mkdir /out && cp target/release/laya-servers /out/ && \
-    find target/release -maxdepth 1 -name '*.so*' -exec cp -L {} /out/ \;
+    for lib in target/release/*.so*; do \
+        [ -e "$lib" ] || continue; cp -L "$lib" /out/; \
+    done && \
+    ls -la /out && \
+    case "$CARGO_FEATURES" in *cuda*) \
+        test -f /out/libonnxruntime_providers_shared.so && \
+        test -f /out/libonnxruntime_providers_cuda.so ;; esac
 
 FROM ubuntu:24.04 AS cpu
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3t64 libstdc++6 curl && rm -rf /var/lib/apt/lists/*
-COPY --from=build /out/ /usr/local/bin/
-ENV LD_LIBRARY_PATH=/usr/local/bin \
+# Binary and ORT shared libraries live together in /app, where ORT looks for
+# libonnxruntime_providers_*.so.
+COPY --from=build /out/ /app/
+ENV PATH=/app:$PATH \
+    LD_LIBRARY_PATH=/app \
     HF_HOME=/root/.cache/huggingface \
     LAYA_DEVICE=cpu LAYA_DTYPE=fp32 \
     LAYA_HOST=0.0.0.0 LAYA_PORT=8000
@@ -39,14 +51,15 @@ VOLUME ["/root/.cache/huggingface"]
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${LAYA_PORT}/ready" || exit 1
-CMD ["laya-servers"]
+CMD ["/app/laya-servers"]
 
 # Default image retains this project's NVIDIA/Dokploy deployment target.
 FROM nvidia/cuda:13.0.3-cudnn-runtime-ubuntu24.04 AS cuda
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3t64 libstdc++6 curl && rm -rf /var/lib/apt/lists/*
-COPY --from=build /out/ /usr/local/bin/
-ENV LD_LIBRARY_PATH=/usr/local/bin:/usr/local/cuda/lib64 \
+COPY --from=build /out/ /app/
+ENV PATH=/app:$PATH \
+    LD_LIBRARY_PATH=/app:/usr/local/cuda/lib64 \
     HF_HOME=/root/.cache/huggingface \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     LAYA_DEVICE=cuda LAYA_DTYPE=fp16 \
@@ -56,4 +69,4 @@ VOLUME ["/root/.cache/huggingface"]
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${LAYA_PORT}/ready" || exit 1
-CMD ["laya-servers"]
+CMD ["/app/laya-servers"]
