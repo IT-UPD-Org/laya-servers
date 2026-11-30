@@ -1,0 +1,13 @@
+laya-servers Rust ONNX migration
+
+The sequential input construction, option rendering, token budgeting and answer
+postprocessing in src/encoding.rs and src/protocol.rs are Rust adaptations of
+laya 0.4.16 (laya/common.py, laya/onnx_agent.py, laya/serve.py and
+laya/confidence.py), published by Convai Innovations / NandhaKishorM under the
+Apache License, Version 2.0. The implementations were modified to use native
+Rust tokenizers, bounded caching and lazy cross-request batching.
+Upstream: https://github.com/NandhaKishorM/laya
+
+Model: convaiinnovations/laya-multilingual
+ONNX conversion: onnx-community/laya-multilingual-ONNX by shreyask.
+Model weights are downloaded separately and are not included in this repository.

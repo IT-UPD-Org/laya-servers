@@ -1,0 +1,33 @@
+[package]
+name = "laya-servers"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Bounded, dynamically batched Rust ONNX server for Laya multilingual decisions"
+license = "Apache-2.0"
+
+[features]
+default = []
+cuda = ["ort/cuda"]
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8.9"
+bytes = "1"
+http-body = "1"
+hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
+moka = { version = "0.12", features = ["sync"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "tracing", "download-binaries", "copy-dylibs", "tls-rustls", "api-24", "lax-feature-matching"] }
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+subtle = "2.6"
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

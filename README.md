@@ -1,50 +1,92 @@
 # laya-servers
 
-Docker image that serves [Laya](https://github.com/NandhaKishorM/laya)'s System One API with the
-multilingual model [`convaiinnovations/laya-multilingual`](https://huggingface.co/convaiinnovations/laya-multilingual)
-(mmBERT-base, 100+ languages) on an NVIDIA GPU.
+Rust + ONNX Runtime server for
+[`onnx-community/laya-multilingual-ONNX`](https://huggingface.co/onnx-community/laya-multilingual-ONNX),
+serving `POST /v1/systemone` and `POST /v1/systemone/batch` on port 8000.
 
-- Dependencies are managed with [uv](https://docs.astral.sh/uv/): `laya[serve]` from PyPI and
-  `torch` from PyTorch's CUDA 13.0 index, pinned in `uv.lock`.
-- The server is Laya's own `laya-serve`: `POST /v1/systemone`, `POST /v1/systemone/batch`,
-  `GET /health`, on port 8000.
-- Only `convaiinnovations/laya-multilingual` is loaded, at startup (`LAYA_EXTRA_MODELS` points the`n  `multilingual` name at that repo instead of the subfolder in Laya's combined repo).
+## Deploy
 
-## Run
+### Dokploy (NVIDIA GPU)
 
-```bash
+1. Create an application from this repository, build type **Dockerfile**,
+   Dockerfile path `Dockerfile`, no build target, no command override.
+2. Environment:
+   ```env
+   LAYA_API_KEY=<secret>
+   LAYA_REVISION=46b77bbf5642fec5f14e540570228a8cbe8ab81f
+   ```
+3. Mount `/AppData2/hf-cache` -> `/root/.cache/huggingface`.
+4. Keep the NVIDIA runtime as the host default (the image sets
+   `NVIDIA_VISIBLE_DEVICES=all`). Container port `8000`. Stop grace period ≥ 70 s.
+5. Deploy. The first start downloads the model (~650 MB fp16) into the cache.
+   Ready when `GET /ready` returns 200.
+6. Core: `LAYA_BASE_URL=http://<app-name>:8000` with the same `LAYA_API_KEY`.
+
+Requires an NVIDIA driver compatible with CUDA 13.
+
+No GPU: set build target `cpu` and build arg `CARGO_FEATURES=` (empty).
+
+### Docker
+
+GPU:
+
+```sh
 docker build -t laya-servers .
 docker run --gpus all -p 8000:8000 \
   -e LAYA_API_KEY=change-me \
-  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -v hf-cache:/root/.cache/huggingface \
   laya-servers
-curl -s localhost:8000/health
 ```
 
-The first start downloads the model (about 1.3 GB) into `/root/.cache/huggingface/hub`; mount that
-directory so restarts reuse it.
+CPU:
 
-### Dokploy
+```sh
+docker build --target cpu --build-arg CARGO_FEATURES= -t laya-servers:cpu .
+docker run -p 8000:8000 \
+  -e LAYA_API_KEY=change-me \
+  -v hf-cache:/root/.cache/huggingface \
+  laya-servers:cpu
+```
 
-- Source: this repo, build type **Dockerfile**. No command or arguments: the image runs `laya-serve`.
-- Mount: bind `/AppData2/hf-cache` → `/root/.cache/huggingface` (the cache the vLLM apps share).
-- Env: `LAYA_API_KEY=<secret>`. The GPU is exposed through the image's `NVIDIA_VISIBLE_DEVICES=all`
-  (Swarm services cannot reserve a GPU; Dokploy's GPU setup makes the NVIDIA runtime the default).
-- Internal URL for other apps: `http://<app-name>:8000`.
+Check: `curl http://localhost:8000/ready`.
 
 ## Settings
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LAYA_API_KEY` | (none) | If set, requests need `Authorization: Bearer <key>` |
-| `LAYA_DEVICE` | `cuda` | `cuda` or `cpu` (set `cpu` when the GPU is full) |
-| `LAYA_MODELS` / `LAYA_DEFAULT_MODEL` | `multilingual` | Checkpoints to load / use by default |
-| `LAYA_REVISION` | `main` | Hugging Face branch or commit to download; pin a commit SHA for reproducible deploys |
-| `LAYA_PORT` | `8000` | Listen port |
-| `HF_HOME` / `HF_HUB_CACHE` | `/root/.cache/huggingface` / `…/hub` | Model cache |
+| `LAYA_API_KEY` | unset | Require `Authorization: Bearer <key>` |
+| `LAYA_HOST` / `LAYA_PORT` | `0.0.0.0` / `8000` | Listen address |
+| `LAYA_MODEL_REPO` | `onnx-community/laya-multilingual-ONNX` | Hugging Face model repository |
+| `LAYA_REVISION` | `main` | Model branch or commit; pin a commit in production |
+| `LAYA_MODEL_DIR` | unset | Local model folder; skips downloading |
+| `LAYA_DEVICE` | `cuda` (GPU image) / `cpu` | `cuda` or `cpu` |
+| `LAYA_DTYPE` | `fp16` (GPU) / `fp32` (CPU) | CPU requires `fp32` |
+| `HF_HOME` | `/root/.cache/huggingface` | Model cache |
+| `HF_TOKEN` | unset | Hugging Face token for private models |
+| `LAYA_THREADS` | `2` (GPU) / CPU count − 3 (CPU) | ONNX Runtime CPU threads |
+| `LAYA_PREPROCESS_THREADS` | `2` | Tokenization threads |
+| `LAYA_MAX_CONCURRENT` | `64` | Max in-flight requests; extra get 503 |
+| `LAYA_MAX_PENDING_BYTES` | `67108864` | Memory budget for queued requests |
+| `LAYA_HEAD_CACHE_BYTES` | `8388608` | Question cache size |
+| `LAYA_MAX_BATCH_ROWS` | `128` (GPU) / `64` (CPU) | Max questions per model run (1–256) |
+| `LAYA_MAX_BATCH_TOKENS` | `65536` (GPU) / `16384` (CPU) | Max `rows × length` per model run |
+| `LAYA_MAX_ATTENTION_CELLS` | `33554432` (GPU) / `4194304` (CPU) | Max `rows × length²` per model run |
+| `LAYA_TARGET_BATCH_MS` | `150` (GPU) / `400` (CPU) | Max time one model run may take; sizes batches from the speed measured at startup |
+| `LAYA_BATCH_WAIT_MS` | `3` | Wait to collect simultaneous calls into one run |
+| `LAYA_CACHE_ENTRIES` | `4096` | Recent model results kept for identical questions (`0` disables) |
+| `LAYA_CACHE_TTL_SECONDS` | `30` | How long a cached result is reused |
+| `LAYA_MAX_TOKEN_BUDGET` | `1024` | Max `max_len` / `head_max_len` a request may set (≤ 8192) |
+| `LAYA_BODY_READ_TIMEOUT_MS` | `10000` | Time allowed to upload the body |
+| `LAYA_REQUEST_TIMEOUT_MS` | `60000` | Total request time limit; work that cannot finish in time gets 503 with `Retry-After` |
+| `LAYA_GPU_MEMORY_MB` | `6144` | CUDA memory limit; unused memory is returned when traffic stops. Startup fails if the largest batch does not fit |
+| `LAYA_GPU_DEVICE` | `0` | CUDA device index |
+| `LAYA_GPU_TF32` | `true` | Use TF32 tensor cores for fp32 on Ampere and newer GPUs |
+| `LAYA_JEV_STRICT` | `false` | Return only standard Jev fields |
+| `RUST_LOG` | `laya_servers=info,ort=warn` | Log level |
 
-## Updating
+`LAYA_MAX_TOKEN_BUDGET` must not exceed `LAYA_MAX_BATCH_TOKENS`, and its square
+must not exceed `LAYA_MAX_ATTENTION_CELLS`.
 
-```bash
-uv lock --upgrade-package laya   # or edit the pins in pyproject.toml, then `uv lock`
-```
+## License
+
+Apache-2.0. See `LICENSE` and `NOTICE`.
