@@ -1,11 +1,23 @@
 # Build a native Rust server. CUDA EP uses ORT's CUDA 13 distribution; CPU-only
 # deployment can select --build-arg CARGO_FEATURES= and --target cpu instead.
-FROM rust:1.99-slim-bookworm AS build
+#
+# ORT's prebuilt static library needs glibc >= 2.38 and libstdc++ from GCC >= 13
+# (__isoc23_strtol, basic_string::_M_replace_cold), so build and run on Ubuntu 24.04
+# (glibc 2.39, GCC 13), the same base as the CUDA runtime image. Debian bookworm
+# (glibc 2.36, GCC 12) fails to link.
+FROM ubuntu:24.04 AS build
 ARG CARGO_FEATURES=cuda
-ENV ORT_CUDA_VERSION=13
+ARG RUST_VERSION=1.99.1
+ENV ORT_CUDA_VERSION=13 \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev cmake g++ ca-certificates && rm -rf /var/lib/apt/lists/*
+    curl ca-certificates pkg-config libssl-dev cmake g++ && rm -rf /var/lib/apt/lists/* && \
+    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" && \
+    rustc --version
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -14,9 +26,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir /out && cp target/release/laya-servers /out/ && \
     find target/release -maxdepth 1 -name '*.so*' -exec cp -L {} /out/ \;
 
-FROM debian:bookworm-slim AS cpu
+FROM ubuntu:24.04 AS cpu
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libssl3 libstdc++6 curl && rm -rf /var/lib/apt/lists/*
+    ca-certificates libssl3t64 libstdc++6 curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
 ENV LD_LIBRARY_PATH=/usr/local/bin \
     HF_HOME=/root/.cache/huggingface \
