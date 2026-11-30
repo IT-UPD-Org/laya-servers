@@ -89,4 +89,4 @@ must not exceed `LAYA_MAX_ATTENTION_CELLS`.
 
 ## License
 
-Apache-2.0. See `LICENSE` and `NOTICE`.
+MIT © IT UPD. See `LICENSE`.

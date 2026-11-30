@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Bounded, dynamically batched Rust ONNX server for Laya multilingual decisions"
-license = "Apache-2.0"
+license = "MIT"
 
 [features]
 default = []
