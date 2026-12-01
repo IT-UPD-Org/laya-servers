@@ -68,6 +68,7 @@ Check: `curl http://localhost:8000/ready`.
 | `LAYA_MAX_CONCURRENT` | `64` | Max in-flight requests; extra get 503 |
 | `LAYA_MAX_PENDING_BYTES` | `67108864` | Memory budget for queued requests |
 | `LAYA_HEAD_CACHE_BYTES` | `8388608` | Question cache size |
+| `LAYA_STATE_CACHE_BYTES` | `1048576` | CPU token cache for repeated state segments (`0` disables). Uses `LAYA_CACHE_TTL_SECONDS`. |
 | `LAYA_MAX_BATCH_ROWS` | `128` (GPU) / `64` (CPU) | Max questions per model run (1–256) |
 | `LAYA_MAX_BATCH_TOKENS` | `65536` (GPU) / `16384` (CPU) | Max `rows × length` per model run |
 | `LAYA_MAX_ATTENTION_CELLS` | `33554432` (GPU) / `4194304` (CPU) | Max `rows × length²` per model run |
@@ -86,6 +87,10 @@ Check: `curl http://localhost:8000/ready`.
 
 `LAYA_MAX_TOKEN_BUDGET` must not exceed `LAYA_MAX_BATCH_TOKENS`, and its square
 must not exceed `LAYA_MAX_ATTENTION_CELLS`.
+
+## Reusing context
+
+The pinned FP16 CUDA graph maps the 375 MiB token table from the immutable external weights on the host and transfers only the distinct rows in the current batch. The model stays preloaded and releases unused GPU arena regions after each serving pass. The pinned tokenizer can safely reuse unchanged newline-delimited portions of a growing state. The encoder is bidirectional: changed effective model inputs still run a full forward, while exact token rows can use cached logits. Authenticated `/health` exposes `state_token_cache_hits`, `cache_hits` and actual model `rows`. Caches are per process, CPU-only and do not persist conversation data.
 
 ## License
 

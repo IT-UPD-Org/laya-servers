@@ -3,14 +3,16 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 
 use anyhow::{Result, anyhow, bail};
 use moka::sync::Cache;
+use ring::digest::{SHA256, digest};
 use serde_json::Value;
-use tokenizers::{Tokenizer, TruncationParams};
+use tokenizers::Tokenizer;
 
 use crate::protocol::{Question, render_text};
+use crate::state_tokens::{StateCache, StateTokens, TOKENIZER_SHA256};
 
 pub struct Encoder {
     tok: Tokenizer,
-    option_tok: Tokenizer,
+    states: StateCache,
     bos: i64,
     sep: i64,
     mask: i64,
@@ -29,9 +31,20 @@ struct Head {
 }
 
 impl Encoder {
-    pub fn load(model_dir: &Path, cache_bytes: u64) -> Result<Self> {
-        let mut tok =
-            Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| anyhow!(e))?;
+    pub fn load(
+        model_dir: &Path,
+        cache_bytes: u64,
+        state_cache_bytes: u64,
+        ttl: std::time::Duration,
+    ) -> Result<Self> {
+        let bytes = std::fs::read(model_dir.join("tokenizer.json"))?;
+        let sha: String = digest(&SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut tok = Tokenizer::from_bytes(&bytes).map_err(|e| anyhow!(e))?;
+        drop(bytes);
         tok.with_padding(None);
         tok.with_truncation(None).map_err(|e| anyhow!(e))?;
         let cfg: Value =
@@ -51,13 +64,11 @@ impl Encoder {
         let (_, sep) = special("sep_token")?;
         let (mask_text, mask) = special("mask_token")?;
         let (_, pad) = special("pad_token")?;
-        let mut option_tok = tok.clone();
-        option_tok
-            .with_truncation(Some(TruncationParams {
-                max_length: 48,
-                ..Default::default()
-            }))
-            .map_err(|e| anyhow!(e))?;
+        let states = StateCache::new(
+            sha == TOKENIZER_SHA256 && mask_text == "<mask>",
+            state_cache_bytes,
+            ttl,
+        )?;
         let heads = Cache::builder()
             .max_capacity(cache_bytes)
             .weigher(|key: &String, head: &Arc<Head>| {
@@ -67,7 +78,7 @@ impl Encoder {
             .build();
         Ok(Self {
             tok,
-            option_tok,
+            states,
             bos,
             sep,
             mask,
@@ -79,6 +90,10 @@ impl Encoder {
 
     pub fn pad_id(&self) -> i64 {
         self.pad
+    }
+
+    pub fn state_cache_hits(&self) -> u64 {
+        self.states.hits()
     }
 
     fn head(&self, q: &Question, budget: usize) -> Result<Arc<Head>> {
@@ -105,11 +120,13 @@ impl Encoder {
         for &i in &q.option_order {
             let text = format!(" {}", q.options[i].replace(&self.mask_text, " "));
             let encoded = self
-                .option_tok
-                .encode(text.as_str(), false)
+                .tok
+                .encode_fast(text.as_str(), false)
                 .map_err(|e| anyhow!(e))?;
             let mut ids = vec![self.mask];
-            ids.extend(encoded.get_ids().iter().map(|id| i64::from(*id)));
+            // No special tokens or stride: the old second tokenizer retained exactly
+            // the first 48 ids. One shared vocabulary suffices for both paths.
+            ids.extend(encoded.get_ids().iter().take(48).map(|id| i64::from(*id)));
             opts.push(ids);
         }
         let (ids, markers, distinct, per_option) = assemble_head(
@@ -154,16 +171,17 @@ impl Encoder {
             }
         }
         let mut encoded_states = Vec::with_capacity(states.len());
+        let keep = heads
+            .iter()
+            .map(|h| max_len.saturating_sub(h.ids.len() + 1))
+            .max()
+            .unwrap_or(0);
         for state in states {
             let text = render_text(state).replace(&self.mask_text, " ");
-            let encoding = self
-                .tok
-                .encode(text.as_str(), false)
-                .map_err(|e| anyhow!(e))?;
-            encoded_states.push(StateTokens {
-                ids: encoding.get_ids().iter().map(|id| i64::from(*id)).collect(),
-                left: state.is_array(),
-            });
+            encoded_states.push(
+                self.states
+                    .encode(&self.tok, &text, keep, state.is_array())?,
+            );
         }
         Ok(EncodedRequest {
             states: encoded_states,
@@ -207,12 +225,6 @@ fn assemble_head(
     (ids, markers, distinct, per)
 }
 
-#[derive(Debug)]
-struct StateTokens {
-    ids: Vec<i64>,
-    left: bool,
-}
-
 /// Memory is O(unique state tokens + question heads), not O(states × questions × sequence).
 #[derive(Debug)]
 pub struct EncodedRequest {
@@ -250,15 +262,20 @@ impl EncodedRequest {
         };
         let mut ids = Vec::with_capacity(self.row_len(index));
         ids.extend(&head.ids);
-        ids.extend(&state.ids[start..start + used]);
+        ids.extend(
+            state.ids[start..start + used]
+                .iter()
+                .copied()
+                .map(i64::from),
+        );
         ids.push(self.sep);
         ids.truncate(self.max_len);
         EncodedRow {
             ids,
             markers: head.markers.clone(),
             qtype: head.qtype,
-            state_tokens: state.ids.len(),
-            state_tokens_dropped: state.ids.len() - used,
+            state_tokens: state.total,
+            state_tokens_dropped: state.total - used,
             options_total: head.markers.len(),
             options_distinct: head.distinct,
             tokens_per_option: head.per_option,
@@ -302,6 +319,7 @@ mod tests {
         let r = EncodedRequest {
             states: vec![StateTokens {
                 ids: vec![20, 21, 22, 23, 24],
+                total: 5,
                 left: true,
             }],
             heads: vec![head],

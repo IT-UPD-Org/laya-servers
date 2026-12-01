@@ -17,6 +17,7 @@ pub struct Config {
     pub max_concurrent: usize,
     pub max_pending_bytes: usize,
     pub head_cache_bytes: u64,
+    pub state_cache_bytes: u64,
     pub max_batch_rows: usize,
     pub max_batch_tokens: usize,
     pub max_attention_cells: usize,
@@ -86,6 +87,7 @@ impl Config {
                 1024 * 1024 * 1024,
             )? as u64,
             // GPUs are fastest with large batches; CPUs gain little past a few rows.
+            state_cache_bytes: number("LAYA_STATE_CACHE_BYTES", 1_048_576, 0, 67_108_864)? as u64,
             max_batch_rows: number("LAYA_MAX_BATCH_ROWS", if gpu { 128 } else { 64 }, 1, 256)?,
             max_batch_tokens: number(
                 "LAYA_MAX_BATCH_TOKENS",

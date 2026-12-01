@@ -1,8 +1,11 @@
 mod config;
 mod encoding;
+mod host_memory;
 mod model;
 mod protocol;
 mod scheduler;
+mod state_tokens;
+mod token_table;
 
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -73,7 +76,12 @@ async fn main() -> Result<()> {
     let cfg = Arc::new(Config::from_env()?);
     let dir = model::artifacts(&cfg)?;
     let calibration = Arc::new(model::calibration(&dir)?);
-    let encoder = Arc::new(Encoder::load(&dir, cfg.head_cache_bytes)?);
+    let encoder = Arc::new(Encoder::load(
+        &dir,
+        cfg.head_cache_bytes,
+        cfg.state_cache_bytes,
+        cfg.cache_ttl,
+    )?);
     tracing::info!(device=cfg.device,dtype=cfg.dtype,threads=cfg.threads,model=%cfg.model_repo,"loading ONNX session");
     let mut engine = model::Engine::load(&cfg, &dir, encoder.pad_id())?;
     let warm = PreparedRequest::parse(
@@ -162,6 +170,7 @@ async fn main() -> Result<()> {
         .route("/v1/systemone", post(single))
         .route("/v1/systemone/batch", post(batch))
         .with_state(state);
+    host_memory::trim();
     let listener = tokio::net::TcpListener::bind((cfg.host.as_str(), cfg.port)).await?;
     tracing::info!(address=%listener.local_addr()?,"ready");
     axum::serve(listener, app)
@@ -202,6 +211,7 @@ async fn health(State(app): State<App>, headers: HeaderMap) -> Response {
         "batches":app.scheduler.stats.batches.load(Ordering::Relaxed),"rows":app.scheduler.stats.rows.load(Ordering::Relaxed),
         "failed_batches":app.scheduler.stats.failed_batches.load(Ordering::Relaxed),
         "cache_hits":app.scheduler.stats.cache_hits.load(Ordering::Relaxed),
+        "state_token_cache_hits":app.encoder.state_cache_hits(),
         "coalesced_rows":app.scheduler.stats.coalesced.load(Ordering::Relaxed),
         "queued_work_ms":(app.scheduler.stats.queued_units.load(Ordering::Relaxed) as f64*app.scheduler.stats.ms_per_unit()).round(),
         "run_overhead_ms":(app.scheduler.stats.overhead_ms()*10.0).round()/10.0})).into_response()

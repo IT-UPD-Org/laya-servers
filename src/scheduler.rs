@@ -479,19 +479,28 @@ impl ResultCache {
         Some((logits.clone(), *act))
     }
     fn insert(&mut self, key: u128, logits: Arc<[f32]>, act: [f32; 2], now: Instant) {
-        if self.capacity == 0 || self.map.contains_key(&key) {
+        if self.capacity == 0 || self.ttl.is_zero() {
             return;
         }
-        self.map.insert(key, (now, logits, act));
-        self.order.push_back((key, now));
-        // Insertion order is also expiry order, so both bounds evict from the front.
+        // Discard expired entries *before* checking membership. An expired key
+        // requested repeatedly must be able to populate a fresh hit.
         while let Some(&(old, at)) = self.order.front() {
-            if self.map.len() <= self.capacity && now.duration_since(at) <= self.ttl {
+            if now.duration_since(at) <= self.ttl {
                 break;
             }
             self.order.pop_front();
             self.map.remove(&old);
         }
+        if self.map.contains_key(&key) {
+            return;
+        }
+        if self.map.len() == self.capacity
+            && let Some((old, _)) = self.order.pop_front()
+        {
+            self.map.remove(&old);
+        }
+        self.map.insert(key, (now, logits, act));
+        self.order.push_back((key, now));
     }
 }
 
@@ -694,10 +703,10 @@ fn run(
             }
         }
         if !batch.rows.is_empty() {
-            // Return device-arena memory when the queue drains; keep it while busy.
-            let idle_after = !pending.iter().any(Pending::eligible);
             let started = Instant::now();
-            match engine.infer(&batch.rows, idle_after) {
+            // Only model weights stay resident between real forwards, including
+            // when every remaining row is served from cache or cancelled.
+            match engine.infer(&batch.rows, true) {
                 Ok(outputs) => {
                     let ms = started.elapsed().as_secs_f64() * 1000.0;
                     let sample = (ms - stats.overhead_ms()).max(0.0)
@@ -778,6 +787,9 @@ mod tests {
         assert!(cache.get(0, start).is_none(), "oldest entry evicted");
         assert_eq!(cache.get(2, start).unwrap().0[0], 2.0);
         assert!(cache.get(2, start + Duration::from_secs(11)).is_none());
+        let later = start + Duration::from_secs(11);
+        cache.insert(2, Arc::from([9.0_f32]), [1.0, 0.0], later);
+        assert_eq!(cache.get(2, later).unwrap().0[0], 9.0);
         assert_eq!(cache.map.len(), cache.order.len());
     }
 

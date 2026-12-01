@@ -141,6 +141,7 @@ pub struct Engine {
     pub pad_id: i64,
     buffers: Buffers,
     shrink: Option<RunOptions>,
+    token_table: Option<crate::token_table::TokenTable>,
     /// Pad sequence length up to a multiple of this. On GPU, a few fixed shapes let
     /// cuDNN/cuBLAS reuse tuned kernels instead of selecting new ones for every length.
     align: usize,
@@ -183,7 +184,10 @@ impl Engine {
                     .map_err(ort::Error::<()>::from)?;
                 // Release activation memory back to the driver when traffic stops.
                 let mut options = RunOptions::new()?;
-                options.set("memory.enable_memory_arena_shrinkage", "gpu:0")?;
+                options.set(
+                    "memory.enable_memory_arena_shrinkage",
+                    format!("gpu:{}", cfg.gpu_device),
+                )?;
                 shrink = Some(options);
             }
             #[cfg(not(feature = "cuda"))]
@@ -201,7 +205,20 @@ impl Engine {
         } else {
             "model"
         };
-        let session = builder.commit_from_file(dir.join("onnx").join(format!("{stem}.onnx")))?;
+        let source = dir.join("onnx").join(format!("{stem}.onnx"));
+        let compact = cfg.device == "cuda"
+            && cfg.dtype == "fp16"
+            && cfg.model_repo == "onnx-community/laya-multilingual-ONNX"
+            && crate::token_table::supported(&source)?;
+        let (graph, token_table) = if compact {
+            (
+                crate::token_table::prepare(&source)?,
+                Some(crate::token_table::TokenTable::open(&source)?),
+            )
+        } else {
+            (source, None)
+        };
+        let session = builder.commit_from_file(graph)?;
         let expected = [
             "input_ids",
             "attention_mask",
@@ -209,7 +226,12 @@ impl Engine {
             "marker_mask",
             "qtype",
         ];
-        if session.inputs().len() != expected.len()
+        if session.inputs().len() != expected.len() + usize::from(compact)
+            || (compact
+                && !session
+                    .inputs()
+                    .iter()
+                    .any(|o| o.name() == crate::token_table::INPUT))
             || expected
                 .iter()
                 .any(|n| !session.inputs().iter().any(|o| o.name() == *n))
@@ -226,6 +248,7 @@ impl Engine {
             pad_id,
             buffers: Buffers::default(),
             shrink,
+            token_table,
             align: if cfg.device == "cuda" { 64 } else { 1 },
         })
     }
@@ -298,17 +321,37 @@ impl Engine {
             buf.mask[i * k..i * k + row.markers.len()].fill(true);
             buf.qtype.push(row.qtype);
         }
-        let inputs = ort::inputs![
+        let compact_rows = match self.token_table.as_mut() {
+            Some(table) => Some(table.gather(&mut buf.ids)?),
+            None => None,
+        };
+        let mut inputs = ort::inputs![
             "input_ids"=>TensorRef::from_array_view(([b,s],&buf.ids[..]))?,
             "attention_mask"=>TensorRef::from_array_view(([b,s],&buf.att[..]))?,
             "marker_pos"=>TensorRef::from_array_view(([b,k],&buf.pos[..]))?,
             "marker_mask"=>TensorRef::from_array_view(([b,k],&buf.mask[..]))?,
             "qtype"=>TensorRef::from_array_view(([b],&buf.qtype[..]))?,
         ];
+        if let Some(compact_rows) = compact_rows {
+            inputs.push((
+                crate::token_table::INPUT.into(),
+                TensorRef::from_array_view((
+                    [
+                        compact_rows.len() / crate::token_table::WIDTH,
+                        crate::token_table::WIDTH,
+                    ],
+                    compact_rows,
+                ))?
+                .into(),
+            ));
+        }
         let out = match self.shrink.as_ref().filter(|_| release_memory) {
             Some(options) => self.session.run_with_options(inputs, options)?,
             None => self.session.run(inputs)?,
         };
+        if release_memory && let Some(table) = self.token_table.as_mut() {
+            table.trim();
+        }
         let (ls, logits) = out["logits"].try_extract_tensor::<f32>()?;
         let (acs, acts) = out["act_logits"].try_extract_tensor::<f32>()?;
         if ls[..] != [b as i64, k as i64] || acs[..] != [b as i64, 2] {

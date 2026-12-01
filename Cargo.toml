@@ -12,12 +12,19 @@ cuda = ["ort/cuda"]
 
 [dependencies]
 anyhow = "1.0"
+bytemuck = "1"
+half = { version = "2", features = ["bytemuck"] }
+memmap2 = "0.9"
+onnx-protobuf = "=0.2.3"
+protobuf = "=3.4.0"
+tempfile = "3"
+ring = "0.17"
 axum = "0.8.9"
 bytes = "1"
 http-body = "1"
 hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
 moka = { version = "0.12", features = ["sync"] }
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "tracing", "download-binaries", "copy-dylibs", "tls-rustls", "api-24", "lax-feature-matching"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "tracing", "download-binaries", "copy-dylibs", "tls-rustls", "api-24", "lax-feature-matching", "half"] }
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
